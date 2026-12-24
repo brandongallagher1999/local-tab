@@ -520,10 +520,64 @@ button:disabled {
   background: #1a202c;
 }
 
-/* alphaTab Cursor & Selection Styling (Songsterr-style clean playhead) */
+/* alphaTab Cursor & Selection Styling (Synth mode) */
 .at-cursors {
   z-index: 20 !important;
   pointer-events: none !important;
+}
+
+.mp3-clock-active .at-cursors {
+  display: none !important;
+}
+
+/* Direct GPU-accelerated MP3 playhead & bar highlight (stateless 120 FPS sync) */
+.lt-cursor-bar {
+  position: absolute;
+  top: 0;
+  left: 0;
+  background: rgba(56, 189, 248, 0.12);
+  border-radius: 3px;
+  pointer-events: none;
+  z-index: 18;
+  will-change: transform, width, height;
+}
+
+.theme-dark .lt-cursor-bar {
+  background: rgba(56, 189, 248, 0.14);
+}
+
+.lt-cursor-beat {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 3px;
+  background: #ef4444;
+  border-radius: 1.5px;
+  box-shadow: 0 0 8px rgba(239, 68, 68, 0.45);
+  pointer-events: none;
+  z-index: 25;
+  will-change: transform, height;
+}
+
+.theme-dark .lt-cursor-beat {
+  background: #38bdf8;
+  box-shadow: 0 0 10px rgba(56, 189, 248, 0.65);
+}
+
+.lt-cursor-beat::before {
+  content: '';
+  position: absolute;
+  top: -7px;
+  left: -4.5px;
+  width: 0;
+  height: 0;
+  border-left: 6px solid transparent;
+  border-right: 6px solid transparent;
+  border-top: 8px solid #ef4444;
+}
+
+.theme-dark .lt-cursor-beat::before {
+  border-top-color: #38bdf8;
 }
 
 .at-cursor-bar {

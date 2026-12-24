@@ -18,6 +18,7 @@ const api: LocalTabApi = {
   readSongTabBytes: (songId) => ipcRenderer.invoke('library:readTabBytes', songId),
   getSongAudioUrl: (songId) => ipcRenderer.invoke('library:getAudioUrl', songId),
   readSongAudioBytes: (songId) => ipcRenderer.invoke('library:readAudioBytes', songId),
+  autoSyncSong: (songId, barStartsMs) => ipcRenderer.invoke('library:autoSync', songId, barStartsMs),
   updateSongMeta: (songId, patch) => ipcRenderer.invoke('library:updateMeta', songId, patch),
   deleteSong: (songId) => ipcRenderer.invoke('library:delete', songId),
   revealLibraryFolder: (songId) => ipcRenderer.invoke('library:reveal', songId),

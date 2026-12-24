@@ -80,6 +80,7 @@ export interface LocalTabApi {
   readSongTabBytes: (songId: string) => Promise<Uint8Array | null>;
   getSongAudioUrl: (songId: string) => Promise<string | null>;
   readSongAudioBytes: (songId: string) => Promise<Uint8Array | null>;
+  autoSyncSong: (songId: string, barStartsMs: number[]) => Promise<SongMeta>;
   updateSongMeta: (
     songId: string,
     patch: Partial<Pick<SongMeta, 'title' | 'artist' | 'audioOffsetMs' | 'syncPoints' | 'songsterrUrl' | 'songsterrId' | 'lastPlayedAt' | 'bpmOverride'>>

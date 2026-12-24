@@ -6,7 +6,14 @@ import {
   useState,
 } from 'react';
 import * as alphaTab from '@coderline/alphatab';
-import type { AudioMode, SheetTheme, TrackInfo } from '../types';
+import type { AudioMode, SheetTheme, SyncPointData, TrackInfo } from '../types';
+import {
+  beatToAudioMs,
+  buildBarTimeline,
+  computeBarStartsMs,
+  lookupCursorAtAudioMs,
+  type BarTimelineEntry,
+} from '../utils/audioSync';
 import { startWebAudioCountIn, type CountInController } from '../utils/countIn';
 
 const TRACK_COLORS = [
@@ -35,6 +42,8 @@ export interface TabViewerHandle {
   setLoop: (enabled: boolean) => void;
   setMasterVolume: (volume: number) => void;
   getCurrentTimeMs: () => number;
+  getBarStartsMs: () => number[];
+  getCurrentBarIndex: () => number;
 }
 
 interface TabViewerProps {
@@ -43,6 +52,7 @@ interface TabViewerProps {
   tabBytes?: Uint8Array | null;
   audioBytes?: Uint8Array | null;
   audioOffsetMs: number;
+  syncPoints?: SyncPointData[];
   audioMode: AudioMode;
   sheetTheme: SheetTheme;
   showStandardNotation?: boolean;
@@ -82,19 +92,6 @@ function applyThemeResources(settings: alphaTab.Settings, theme: SheetTheme) {
   }
 }
 
-function setInitialSyncPoint(score: alphaTab.model.Score, offsetMs: number) {
-  if (!score.masterBars || score.masterBars.length === 0) return;
-  const bar = score.masterBars[0];
-  const auto = new alphaTab.model.Automation();
-  auto.type = alphaTab.model.AutomationType.SyncPoint;
-  auto.ratioPosition = 0;
-  const data = new alphaTab.model.SyncPointData();
-  data.barOccurence = 0;
-  data.millisecondOffset = Math.max(0, Math.round(offsetMs));
-  auto.syncPointValue = data;
-  bar.syncPoints = [auto];
-}
-
 function resolveStaveProfile(
   track: alphaTab.model.Track | undefined,
   showStandardNotation: boolean
@@ -112,6 +109,7 @@ export const TabViewer = forwardRef<TabViewerHandle, TabViewerProps>(function Ta
     tabBytes,
     audioBytes,
     audioOffsetMs,
+    syncPoints,
     audioMode,
     sheetTheme,
     showStandardNotation = false,
@@ -130,77 +128,56 @@ export const TabViewer = forwardRef<TabViewerHandle, TabViewerProps>(function Ta
 ) {
   const viewportRef = useRef<HTMLDivElement>(null);
   const surfaceRef = useRef<HTMLDivElement>(null);
+  const audioRef = useRef<HTMLAudioElement>(null);
+  const blobUrlRef = useRef<string | null>(null);
+
   const apiRef = useRef<alphaTab.AlphaTabApi | null>(null);
   const scoreRef = useRef<alphaTab.model.Score | null>(null);
-  const currentTimeRef = useRef(0);
-  const lastAudioModeRef = useRef<AudioMode>(audioMode);
+  const timelineRef = useRef<BarTimelineEntry[]>([]);
+  const lastBarYRef = useRef<number>(-1);
+  const lastBarIndexRef = useRef<number>(0);
+  const lastUiReportRef = useRef<number>(0);
+  const pendingTrackScrollRef = useRef(false);
+  const rafIdRef = useRef<number | null>(null);
+
+  // Direct overlay cursor elements injected into .at-surface (MP3 mode)
+  const mp3BarElRef = useRef<HTMLDivElement | null>(null);
+  const mp3BeatElRef = useRef<HTMLDivElement | null>(null);
+
+  // Synth-mode fallback state
+  const synthTimeRef = useRef(0);
+  const prevSpeedRef = useRef(speed);
   const isPlayingRef = useRef(false);
   const countInCtrlRef = useRef<CountInController | null>(null);
-  const pendingPauseRestoreRef = useRef<number | null>(null);
-  const pendingRenderRestoreRef = useRef<{ timeMs: number; wasPlaying: boolean } | null>(null);
-  const lastSeekGuardRef = useRef<{ wallMs: number; until: number } | null>(null);
-  const prevSpeedRef = useRef(speed);
+
+  const hasExternalAudio = Boolean(audioBytes && audioBytes.byteLength > 0);
+  const isMp3Clock = hasExternalAudio && audioMode === 'backingTrack';
+
   const propsRef = useRef({
     audioMode,
+    audioOffsetMs,
+    syncPoints,
     countInEnabled,
     speed,
     masterVolume,
     showStandardNotation,
+    loopEnabled,
+    isMp3Clock,
   });
-  propsRef.current = { audioMode, countInEnabled, speed, masterVolume, showStandardNotation };
+  propsRef.current = {
+    audioMode,
+    audioOffsetMs,
+    syncPoints,
+    countInEnabled,
+    speed,
+    masterVolume,
+    showStandardNotation,
+    loopEnabled,
+    isMp3Clock,
+  };
 
   const [isRendering, setIsRendering] = useState(false);
   const [countInBeat, setCountInBeat] = useState<{ beat: number; total: number } | null>(null);
-
-  const getBackingTrackAudioMs = (): number | null => {
-    const audioEl = document.querySelector('audio');
-    if (!audioEl || !Number.isFinite(audioEl.currentTime)) return null;
-    return audioEl.currentTime * 1000;
-  };
-
-  const snapCursorTransition = () => {
-    const beatCursor = surfaceRef.current?.querySelector('.at-cursor-beat') as HTMLElement | null;
-    if (beatCursor) {
-      beatCursor.style.transition = 'none';
-    }
-  };
-
-  /** Convert real song time (independent of playbackSpeed) to alphaTab wall time. */
-  const songMsToWallMs = (songMs: number): number => {
-    const spd = Math.max(0.1, propsRef.current.speed);
-    return Math.max(0, songMs) / spd;
-  };
-
-  /** Convert alphaTab wall time back to real song time (independent of playbackSpeed). */
-  const wallMsToSongMs = (wallMs: number): number => {
-    const spd = Math.max(0.1, propsRef.current.speed);
-    return Math.max(0, wallMs) * spd;
-  };
-
-  const seekWallMs = (wallMs: number) => {
-    const api = apiRef.current;
-    if (!api) return;
-    const clamped = Math.max(0, wallMs);
-    currentTimeRef.current = clamped;
-    lastSeekGuardRef.current = { wallMs: clamped, until: Date.now() + 260 };
-    snapCursorTransition();
-    api.timePosition = clamped;
-  };
-
-  const cancelCountIn = () => {
-    if (countInCtrlRef.current) {
-      countInCtrlRef.current.cancel();
-      countInCtrlRef.current = null;
-    }
-    setCountInBeat(null);
-  };
-
-  const applyEffectiveCountIn = (api: alphaTab.AlphaTabApi, enabled: boolean) => {
-    // alphaTab 1.9 BackingTrackPlayer hangs in fillMidiEventQueueToEndTime if built-in countInVolume > 0.
-    // Backing-track mode uses our Web Audio count-in instead.
-    const isBacking = api.settings.player.playerMode === alphaTab.PlayerMode.EnabledBackingTrack;
-    api.countInVolume = isBacking ? 0 : enabled ? 1.0 : 0;
-  };
 
   const callbacksRef = useRef({
     onScoreLoaded,
@@ -217,61 +194,281 @@ export const TabViewer = forwardRef<TabViewerHandle, TabViewerProps>(function Ta
     onError,
   };
 
+  const cancelCountIn = () => {
+    if (countInCtrlRef.current) {
+      countInCtrlRef.current.cancel();
+      countInCtrlRef.current = null;
+    }
+    setCountInBeat(null);
+  };
+
+  const ensureMp3CursorElements = (): { barEl: HTMLDivElement; beatEl: HTMLDivElement; offsetX: number; offsetY: number } | null => {
+    const barEl = mp3BarElRef.current;
+    const beatEl = mp3BeatElRef.current;
+    const surface = surfaceRef.current?.querySelector('.at-surface') as HTMLElement | null;
+    const host = surfaceRef.current?.parentElement as HTMLElement | null;
+    if (!barEl || !beatEl || !surface || !host) return null;
+    const surfRect = surface.getBoundingClientRect();
+    const hostRect = host.getBoundingClientRect();
+    return {
+      barEl,
+      beatEl,
+      offsetX: surfRect.left - hostRect.left,
+      offsetY: surfRect.top - hostRect.top,
+    };
+  };
+
+  const hideMp3CursorElements = () => {
+    if (mp3BarElRef.current) mp3BarElRef.current.style.display = 'none';
+    if (mp3BeatElRef.current) mp3BeatElRef.current.style.display = 'none';
+  };
+
+  const scrollToBarY = (barY: number, barHeight: number, force: boolean) => {
+    const vp = viewportRef.current;
+    const surface = surfaceRef.current?.querySelector('.at-surface') as HTMLElement | null;
+    if (!vp || !surface) return;
+
+    const vpRect = vp.getBoundingClientRect();
+    const surfaceRect = surface.getBoundingClientRect();
+    const absTop = vp.scrollTop + (surfaceRect.top - vpRect.top) + barY;
+    const absBottom = absTop + barHeight;
+
+    const viewTop = vp.scrollTop;
+    const viewBottom = viewTop + vp.clientHeight;
+
+    if (force || absTop < viewTop + 40 || absBottom > viewBottom - 90) {
+      vp.scrollTop = Math.max(0, absTop - vp.clientHeight * 0.25);
+    }
+  };
+
+  /**
+   * Renders the red playhead & bar highlight directly from the real `<audio>` element's
+   * `currentTime`. Completely stateless — immune to seeks, pauses, track switches, and speed changes.
+   */
+  const renderMp3Cursor = (forceScroll: boolean, forceUiUpdate: boolean) => {
+    const audio = audioRef.current;
+    if (!audio || !propsRef.current.isMp3Clock) {
+      hideMp3CursorElements();
+      return;
+    }
+    const timeline = timelineRef.current;
+    if (timeline.length === 0) return;
+
+    const els = ensureMp3CursorElements();
+    if (!els) return;
+
+    const audioMs = (Number.isFinite(audio.currentTime) ? audio.currentTime : 0) * 1000;
+    const pos = lookupCursorAtAudioMs(timeline, audioMs);
+    if (!pos) return;
+
+    const { bar, beatX } = pos;
+    const bx = els.offsetX + bar.x;
+    const by = els.offsetY + bar.y;
+    const px = els.offsetX + beatX - 1.5;
+
+    els.barEl.style.display = 'block';
+    els.barEl.style.transform = `translate3d(${bx}px, ${by}px, 0)`;
+    els.barEl.style.width = `${bar.w}px`;
+    els.barEl.style.height = `${bar.h}px`;
+
+    els.beatEl.style.display = 'block';
+    els.beatEl.style.transform = `translate3d(${px}px, ${by}px, 0)`;
+    els.beatEl.style.height = `${bar.h}px`;
+
+    lastBarIndexRef.current = bar.barIndex;
+
+    if (forceScroll || (lastBarYRef.current !== -1 && Math.abs(bar.y - lastBarYRef.current) > 4)) {
+      scrollToBarY(bar.y, bar.h, forceScroll);
+    }
+    lastBarYRef.current = bar.y;
+
+    const now = performance.now();
+    if (forceUiUpdate || now - lastUiReportRef.current > 60) {
+      lastUiReportRef.current = now;
+      const durMs =
+        Number.isFinite(audio.duration) && audio.duration > 0
+          ? audio.duration * 1000
+          : timeline[timeline.length - 1]?.endAudioMs ?? 0;
+      callbacksRef.current.onPositionChange(audioMs, durMs);
+    }
+  };
+
+  const rebuildTimeline = (forceScroll = false) => {
+    const api = apiRef.current;
+    const score = scoreRef.current;
+    if (!api || !score) {
+      timelineRef.current = [];
+      return;
+    }
+    const audio = audioRef.current;
+    const audioDurMs =
+      audio && Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration * 1000 : 0;
+    timelineRef.current = buildBarTimeline(
+      score,
+      api.renderer?.boundsLookup ?? null,
+      audioDurMs,
+      propsRef.current.audioOffsetMs,
+      propsRef.current.syncPoints
+    );
+    if (propsRef.current.isMp3Clock) {
+      lastBarYRef.current = -1;
+      renderMp3Cursor(forceScroll, true);
+      if (audioRef.current && !audioRef.current.paused) {
+        startRafLoop();
+      }
+    }
+  };
+
+  const startRafLoop = () => {
+    if (rafIdRef.current !== null) return;
+    const tick = () => {
+      if (!propsRef.current.isMp3Clock) {
+        rafIdRef.current = null;
+        return;
+      }
+      renderMp3Cursor(false, false);
+      if (audioRef.current && !audioRef.current.paused) {
+        rafIdRef.current = window.requestAnimationFrame(tick);
+      } else {
+        rafIdRef.current = null;
+      }
+    };
+    rafIdRef.current = window.requestAnimationFrame(tick);
+  };
+
+  const stopRafLoop = () => {
+    if (rafIdRef.current !== null) {
+      window.cancelAnimationFrame(rafIdRef.current);
+      rafIdRef.current = null;
+    }
+  };
+
+  const seekAudioMs = (targetAudioMs: number, forceScroll = true) => {
+    const audio = audioRef.current;
+    if (!audio) return;
+    const maxMs = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration * 1000 : targetAudioMs;
+    const clamped = Math.max(0, Math.min(maxMs, targetAudioMs));
+    audio.currentTime = clamped / 1000;
+    // Immediately place cursor at the exact requested position (zero waiting for browser decode).
+    const timeline = timelineRef.current;
+    const els = ensureMp3CursorElements();
+    if (timeline.length > 0 && els) {
+      const pos = lookupCursorAtAudioMs(timeline, clamped);
+      if (pos) {
+        const { bar, beatX } = pos;
+        const bx = els.offsetX + bar.x;
+        const by = els.offsetY + bar.y;
+        const px = els.offsetX + beatX - 1.5;
+        els.barEl.style.display = 'block';
+        els.barEl.style.transform = `translate3d(${bx}px, ${by}px, 0)`;
+        els.barEl.style.width = `${bar.w}px`;
+        els.barEl.style.height = `${bar.h}px`;
+        els.beatEl.style.display = 'block';
+        els.beatEl.style.transform = `translate3d(${px}px, ${by}px, 0)`;
+        els.beatEl.style.height = `${bar.h}px`;
+        lastBarIndexRef.current = bar.barIndex;
+        lastBarYRef.current = bar.y;
+        if (forceScroll) {
+          scrollToBarY(bar.y, bar.h, true);
+        }
+      }
+    }
+    callbacksRef.current.onPositionChange(clamped, maxMs);
+  };
+
   useImperativeHandle(ref, () => ({
     togglePlay() {
-      const api = apiRef.current;
-      if (!api) return;
       if (countInCtrlRef.current) {
         cancelCountIn();
         return;
       }
-      const isBacking = api.settings.player.playerMode === alphaTab.PlayerMode.EnabledBackingTrack;
-      if (isPlayingRef.current) {
-        // alphaTab 1.9's _onPlayerStateChanged rewinds tickPosition to the start of the current beat/rest on pause.
-        // Snapshot the exact timestamp first so pausing never jumps the MP3 backwards.
-        pendingPauseRestoreRef.current = currentTimeRef.current;
-        api.pause();
+
+      if (propsRef.current.isMp3Clock) {
+        const audio = audioRef.current;
+        if (!audio) return;
+        if (!audio.paused) {
+          audio.pause();
+          stopRafLoop();
+          renderMp3Cursor(false, true);
+          return;
+        }
+        const beginPlay = () => {
+          audio.playbackRate = propsRef.current.speed;
+          audio.preservesPitch = true;
+          audio.volume = propsRef.current.masterVolume;
+          void audio.play().catch((err) => {
+            callbacksRef.current.onError(
+              err instanceof Error ? err.message : 'Failed to start MP3 playback.'
+            );
+          });
+        };
+        if (propsRef.current.countInEnabled) {
+          const score = scoreRef.current;
+          const baseBpm = score?.masterBars[0]?.tempoAutomation?.value ?? score?.tempo ?? 120;
+          const beats = score?.masterBars[0]?.timeSignatureNumerator ?? 4;
+          countInCtrlRef.current = startWebAudioCountIn({
+            bpm: baseBpm * propsRef.current.speed,
+            beats,
+            volume: propsRef.current.masterVolume,
+            onBeat: (beat, total) => setCountInBeat({ beat, total }),
+            onComplete: () => {
+              countInCtrlRef.current = null;
+              setCountInBeat(null);
+              beginPlay();
+            },
+          });
+          return;
+        }
+        beginPlay();
         return;
       }
-      if (isBacking && propsRef.current.countInEnabled) {
-        api.countInVolume = 0;
-        const score = scoreRef.current;
-        const baseBpm = score?.masterBars[0]?.tempoAutomation?.value ?? score?.tempo ?? 120;
-        const beats = score?.masterBars[0]?.timeSignatureNumerator ?? 4;
-        countInCtrlRef.current = startWebAudioCountIn({
-          bpm: baseBpm * propsRef.current.speed,
-          beats,
-          volume: propsRef.current.masterVolume,
-          onBeat: (beat, total) => setCountInBeat({ beat, total }),
-          onComplete: () => {
-            countInCtrlRef.current = null;
-            setCountInBeat(null);
-            if (apiRef.current) {
-              apiRef.current.countInVolume = 0;
-              apiRef.current.play();
-            }
-          },
-        });
-        return;
-      }
-      api.play();
+
+      // Synth mode
+      const api = apiRef.current;
+      if (!api) return;
+      api.playPause();
     },
     stop() {
       cancelCountIn();
-      pendingPauseRestoreRef.current = null;
-      lastSeekGuardRef.current = null;
-      currentTimeRef.current = 0;
+      if (propsRef.current.isMp3Clock) {
+        const audio = audioRef.current;
+        if (audio) {
+          audio.pause();
+          stopRafLoop();
+          seekAudioMs(0, true);
+        }
+        return;
+      }
       const api = apiRef.current;
-      if (!api) return;
-      snapCursorTransition();
-      api.stop();
+      if (api) {
+        synthTimeRef.current = 0;
+        api.stop();
+      }
     },
     seek(songTimeMs: number) {
-      seekWallMs(songMsToWallMs(songTimeMs));
+      if (propsRef.current.isMp3Clock) {
+        seekAudioMs(songTimeMs, true);
+        return;
+      }
+      const api = apiRef.current;
+      if (!api) return;
+      const wallMs = Math.max(0, songTimeMs) / Math.max(0.1, propsRef.current.speed);
+      synthTimeRef.current = wallMs;
+      api.timePosition = wallMs;
     },
     seekRelative(deltaSongMs: number) {
-      const curSongMs = wallMsToSongMs(currentTimeRef.current);
-      seekWallMs(songMsToWallMs(curSongMs + deltaSongMs));
+      if (propsRef.current.isMp3Clock) {
+        const audio = audioRef.current;
+        if (!audio) return;
+        seekAudioMs(audio.currentTime * 1000 + deltaSongMs, true);
+        return;
+      }
+      const api = apiRef.current;
+      if (!api) return;
+      const curSongMs = synthTimeRef.current * Math.max(0.1, propsRef.current.speed);
+      const wallMs = Math.max(0, curSongMs + deltaSongMs) / Math.max(0.1, propsRef.current.speed);
+      synthTimeRef.current = wallMs;
+      api.timePosition = wallMs;
     },
     selectTrack(index: number) {
       const api = apiRef.current;
@@ -279,10 +476,7 @@ export const TabViewer = forwardRef<TabViewerHandle, TabViewerProps>(function Ta
       if (!api || !score) return;
       const track = score.tracks[index];
       if (!track) return;
-      pendingRenderRestoreRef.current = {
-        timeMs: currentTimeRef.current,
-        wasPlaying: isPlayingRef.current,
-      };
+      pendingTrackScrollRef.current = true;
       api.settings.display.staveProfile = resolveStaveProfile(track, propsRef.current.showStandardNotation);
       api.updateSettings();
       api.renderTracks([track]);
@@ -309,12 +503,18 @@ export const TabViewer = forwardRef<TabViewerHandle, TabViewerProps>(function Ta
       if (track) api.changeTrackVolume([track], volume);
     },
     setSpeed(nextSpeed: number) {
+      if (audioRef.current) {
+        audioRef.current.playbackRate = nextSpeed;
+        audioRef.current.preservesPitch = true;
+      }
       const api = apiRef.current;
       if (api) api.playbackSpeed = nextSpeed;
     },
     setCountIn(enabled: boolean) {
       const api = apiRef.current;
-      if (api) applyEffectiveCountIn(api, enabled);
+      if (api) {
+        api.countInVolume = propsRef.current.isMp3Clock ? 0 : enabled ? 1.0 : 0;
+      }
     },
     setMetronome(enabled: boolean) {
       const api = apiRef.current;
@@ -323,22 +523,41 @@ export const TabViewer = forwardRef<TabViewerHandle, TabViewerProps>(function Ta
     setLoop(enabled: boolean) {
       const api = apiRef.current;
       if (api) api.isLooping = enabled;
+      if (audioRef.current) audioRef.current.loop = enabled;
     },
     setMasterVolume(volume: number) {
+      if (audioRef.current) audioRef.current.volume = volume;
       const api = apiRef.current;
       if (api) api.masterVolume = volume;
     },
     getCurrentTimeMs() {
-      const api = apiRef.current;
-      if (api?.settings.player.playerMode === alphaTab.PlayerMode.EnabledBackingTrack) {
-        const audioMs = getBackingTrackAudioMs();
-        if (audioMs !== null) return audioMs;
+      if (propsRef.current.isMp3Clock && audioRef.current) {
+        return audioRef.current.currentTime * 1000;
       }
-      return wallMsToSongMs(currentTimeRef.current);
+      return synthTimeRef.current * Math.max(0.1, propsRef.current.speed);
+    },
+    getBarStartsMs() {
+      const score = scoreRef.current;
+      return score ? computeBarStartsMs(score).barStartsMs : [];
+    },
+    getCurrentBarIndex() {
+      if (propsRef.current.isMp3Clock) {
+        return lastBarIndexRef.current;
+      }
+      const score = scoreRef.current;
+      if (!score) return 0;
+      const { barStartsMs } = computeBarStartsMs(score);
+      const songMs = synthTimeRef.current * Math.max(0.1, propsRef.current.speed);
+      let idx = 0;
+      for (let i = 0; i < barStartsMs.length; i++) {
+        if (barStartsMs[i] <= songMs) idx = i;
+        else break;
+      }
+      return idx;
     },
   }));
 
-  // Initialize alphaTab once
+  // Initialize alphaTab once (used for rendering + Synth mode playback)
   useEffect(() => {
     const surface = surfaceRef.current;
     const viewport = viewportRef.current;
@@ -364,7 +583,7 @@ export const TabViewer = forwardRef<TabViewerHandle, TabViewerProps>(function Ta
     settings.player.scrollElement = viewport;
     settings.player.scrollMode = alphaTab.ScrollMode.Continuous;
     settings.player.scrollOffsetY = -72;
-    settings.player.playerMode = alphaTab.PlayerMode.EnabledAutomatic;
+    settings.player.playerMode = alphaTab.PlayerMode.EnabledSynthesizer;
 
     applyThemeResources(settings, sheetTheme);
 
@@ -374,68 +593,48 @@ export const TabViewer = forwardRef<TabViewerHandle, TabViewerProps>(function Ta
     api.renderStarted.on(() => setIsRendering(true));
     api.renderFinished.on(() => {
       setIsRendering(false);
-      const pending = pendingRenderRestoreRef.current;
-      if (pending) {
-        pendingRenderRestoreRef.current = null;
-        if (pending.wasPlaying) {
-          // Keep MP3 streaming without an audio blip; re-center scroll on the newly rendered track.
-          api.scrollToCursor();
-        } else {
-          currentTimeRef.current = pending.timeMs;
-          api.timePosition = pending.timeMs;
-          api.scrollToCursor();
-        }
-      }
+    });
+    // postRenderFinished fires AFTER the worker swaps in the new track's boundsLookup!
+    api.renderer.postRenderFinished.on(() => {
+      const shouldScroll = pendingTrackScrollRef.current;
+      pendingTrackScrollRef.current = false;
+      rebuildTimeline(shouldScroll);
     });
 
     api.playerReady.on(() => {
-      callbacksRef.current.onPlayerReadyChange(true);
+      if (!propsRef.current.isMp3Clock) {
+        callbacksRef.current.onPlayerReadyChange(true);
+      }
     });
 
     api.playerStateChanged.on((args) => {
+      if (propsRef.current.isMp3Clock) return;
       const playing = args.state === alphaTab.synth.PlayerState.Playing;
       isPlayingRef.current = playing;
-
-      if (!playing && !args.stopped) {
-        // Undo alphaTab 1.9's automatic rewind to the start of the current beat/rest on pause.
-        const savedMs = pendingPauseRestoreRef.current;
-        pendingPauseRestoreRef.current = null;
-        if (savedMs !== null && savedMs >= 0) {
-          currentTimeRef.current = savedMs;
-          api.timePosition = savedMs;
-        }
-      } else {
-        pendingPauseRestoreRef.current = null;
-      }
-
       callbacksRef.current.onPlayStateChange(playing);
     });
 
     api.playerPositionChanged.on((args) => {
-      // Ignore the single transient rewind event emitted by alphaTab during pause restoration.
-      if (pendingPauseRestoreRef.current !== null && !isPlayingRef.current) {
-        return;
-      }
-      // Ignore stale in-flight ticks from before an async MP3 seek settles.
-      const guard = lastSeekGuardRef.current;
-      if (guard && !args.isSeek) {
-        if (Date.now() < guard.until) {
-          if (Math.abs(args.currentTime - guard.wallMs) > 600) {
-            return;
-          }
-          lastSeekGuardRef.current = null;
-        } else {
-          lastSeekGuardRef.current = null;
-        }
-      } else if (args.isSeek) {
-        snapCursorTransition();
-      }
-      currentTimeRef.current = args.currentTime;
-      // Report speed-normalized real song time so 1:00 on the slider is always 1:00 in the song.
-      callbacksRef.current.onPositionChange(
-        wallMsToSongMs(args.currentTime),
-        wallMsToSongMs(args.endTime)
+      if (propsRef.current.isMp3Clock) return;
+      synthTimeRef.current = args.currentTime;
+      const spd = Math.max(0.1, propsRef.current.speed);
+      callbacksRef.current.onPositionChange(args.currentTime * spd, args.endTime * spd);
+    });
+
+    // Clicking any beat on the tab in MP3 mode seeks our `<audio>` clock directly to that beat!
+    api.beatMouseUp.on((beat) => {
+      if (!propsRef.current.isMp3Clock || !beat) return;
+      const mb = beat.voice?.bar?.masterBar;
+      if (!mb) return;
+      const targetMs = beatToAudioMs(
+        timelineRef.current,
+        mb.index,
+        beat.playbackStart,
+        Math.max(1, mb.calculateDuration())
       );
+      if (targetMs !== null) {
+        seekAudioMs(targetMs, false);
+      }
     });
 
     api.scoreLoaded.on((score) => {
@@ -452,12 +651,11 @@ export const TabViewer = forwardRef<TabViewerHandle, TabViewerProps>(function Ta
         color: TRACK_COLORS[idx % TRACK_COLORS.length],
       }));
       const firstTempo = score.masterBars[0]?.tempoAutomation?.value ?? score.tempo ?? 0;
-      const hasBackingTrack = Boolean(score.backingTrack?.rawAudioFile?.byteLength);
       callbacksRef.current.onScoreLoaded({
         tracks,
         activeTrackIndex: 0,
         bpm: firstTempo,
-        hasBackingTrack,
+        hasBackingTrack: Boolean(audioBytes && audioBytes.byteLength > 0),
       });
     });
 
@@ -468,12 +666,48 @@ export const TabViewer = forwardRef<TabViewerHandle, TabViewerProps>(function Ta
 
     return () => {
       cancelCountIn();
+      stopRafLoop();
+      if (blobUrlRef.current) {
+        URL.revokeObjectURL(blobUrlRef.current);
+        blobUrlRef.current = null;
+      }
       api.destroy();
       apiRef.current = null;
       scoreRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Load MP3 into our dedicated `<audio>` element whenever audioBytes change
+  useEffect(() => {
+    const audio = audioRef.current;
+    if (blobUrlRef.current) {
+      URL.revokeObjectURL(blobUrlRef.current);
+      blobUrlRef.current = null;
+    }
+    if (!audio) return;
+
+    audio.pause();
+    stopRafLoop();
+    if (audioBytes && audioBytes.byteLength > 0) {
+      const copy = new Uint8Array(audioBytes.byteLength);
+      copy.set(audioBytes);
+      const blob = new Blob([copy], { type: 'audio/mpeg' });
+      const url = URL.createObjectURL(blob);
+      blobUrlRef.current = url;
+      audio.src = url;
+      audio.preload = 'auto';
+      audio.playbackRate = speed;
+      audio.preservesPitch = true;
+      audio.volume = masterVolume;
+      audio.loop = loopEnabled;
+      audio.load();
+    } else {
+      audio.removeAttribute('src');
+      audio.load();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sourceKey, audioBytes]);
 
   // Load score when source changes
   useEffect(() => {
@@ -482,9 +716,13 @@ export const TabViewer = forwardRef<TabViewerHandle, TabViewerProps>(function Ta
     if (!alphaTex && !tabBytes) return;
 
     try {
+      cancelCountIn();
+      stopRafLoop();
       setIsRendering(true);
       callbacksRef.current.onPlayerReadyChange(false);
-      currentTimeRef.current = 0;
+      synthTimeRef.current = 0;
+      lastBarYRef.current = -1;
+      lastBarIndexRef.current = 0;
 
       const parseSettings = new alphaTab.Settings();
       let score: alphaTab.model.Score;
@@ -497,31 +735,23 @@ export const TabViewer = forwardRef<TabViewerHandle, TabViewerProps>(function Ta
         score = importer.readScore();
       }
 
-      const hasExternalAudio = Boolean(audioBytes && audioBytes.byteLength > 0);
-      if (hasExternalAudio && audioBytes) {
-        const backing = new alphaTab.model.BackingTrack();
-        backing.rawAudioFile = audioBytes;
-        score.backingTrack = backing;
-        setInitialSyncPoint(score, audioOffsetMs);
-      }
-
-      const hasAnyBacking = Boolean(score.backingTrack?.rawAudioFile?.byteLength);
-      api.settings.player.playerMode =
-        hasAnyBacking && audioMode === 'backingTrack'
-          ? alphaTab.PlayerMode.EnabledBackingTrack
-          : alphaTab.PlayerMode.EnabledSynthesizer;
-      lastAudioModeRef.current = hasAnyBacking ? audioMode : 'synth';
-
+      // Always keep alphaTab's internal player in Synthesizer mode (never BackingTrackPlayer).
+      // MP3 playback is driven directly by our `<audio>` element + stateless BoundsLookup cursor!
+      api.settings.player.playerMode = alphaTab.PlayerMode.EnabledSynthesizer;
+      api.settings.player.enableSeekToClick = !isMp3Clock;
       api.settings.display.staveProfile = resolveStaveProfile(score.tracks[0], showStandardNotation);
       api.updateSettings();
       api.renderScore(score, [0]);
 
-      cancelCountIn();
       api.playbackSpeed = speed;
-      applyEffectiveCountIn(api, countInEnabled);
+      api.countInVolume = isMp3Clock ? 0 : countInEnabled ? 1.0 : 0;
       api.metronomeVolume = metronomeEnabled ? 1.0 : 0;
       api.isLooping = loopEnabled;
       api.masterVolume = masterVolume;
+
+      if (isMp3Clock) {
+        callbacksRef.current.onPlayerReadyChange(true);
+      }
     } catch (err) {
       setIsRendering(false);
       callbacksRef.current.onError(
@@ -530,6 +760,36 @@ export const TabViewer = forwardRef<TabViewerHandle, TabViewerProps>(function Ta
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sourceKey, alphaTex, tabBytes, audioBytes]);
+
+  // Toggle cleanly between MP3 clock and Synth mode
+  useEffect(() => {
+    const api = apiRef.current;
+    const audio = audioRef.current;
+    cancelCountIn();
+
+    if (api) {
+      api.settings.player.enableSeekToClick = !isMp3Clock;
+      api.countInVolume = isMp3Clock ? 0 : countInEnabled ? 1.0 : 0;
+      api.updateSettings();
+    }
+
+    if (isMp3Clock) {
+      if (api) api.pause();
+      callbacksRef.current.onPlayerReadyChange(true);
+      rebuildTimeline();
+    } else {
+      if (audio) audio.pause();
+      stopRafLoop();
+      hideMp3CursorElements();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isMp3Clock]);
+
+  // Rebuild timeline immediately whenever syncPoints or audioOffsetMs change
+  useEffect(() => {
+    rebuildTimeline();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [audioOffsetMs, syncPoints]);
 
   // Apply theme changes live
   useEffect(() => {
@@ -556,54 +816,26 @@ export const TabViewer = forwardRef<TabViewerHandle, TabViewerProps>(function Ta
     }
   }, [showStandardNotation]);
 
-  // Apply audio offset sync point updates live
-  useEffect(() => {
-    const api = apiRef.current;
-    const score = scoreRef.current;
-    if (!api || !score || !score.backingTrack?.rawAudioFile?.byteLength) return;
-    setInitialSyncPoint(score, audioOffsetMs);
-    api.updateSyncPoints();
-  }, [audioOffsetMs]);
-
-  // Switch between MP3 backing track and Synth live
-  useEffect(() => {
-    const api = apiRef.current;
-    const score = scoreRef.current;
-    if (!api || !score) return;
-    if (lastAudioModeRef.current === audioMode) return;
-    lastAudioModeRef.current = audioMode;
-
-    const resumeTime = currentTimeRef.current;
-    const hasBacking = Boolean(score.backingTrack?.rawAudioFile?.byteLength);
-    cancelCountIn();
-    pendingPauseRestoreRef.current = null;
-    pendingRenderRestoreRef.current = { timeMs: resumeTime, wasPlaying: false };
-    api.stop();
-    api.settings.player.playerMode =
-      hasBacking && audioMode === 'backingTrack'
-        ? alphaTab.PlayerMode.EnabledBackingTrack
-        : alphaTab.PlayerMode.EnabledSynthesizer;
-    applyEffectiveCountIn(api, countInEnabled);
-    api.updateSettings();
-    api.renderScore(score, [0]);
-  }, [audioMode]);
-
   // Sync scalar player controls
   useEffect(() => {
-    const api = apiRef.current;
     const oldSpeed = prevSpeedRef.current;
     prevSpeedRef.current = speed;
-    if (!api) return;
-    const prevSongMs = currentTimeRef.current * Math.max(0.1, oldSpeed);
-    api.playbackSpeed = speed;
-    // Update currentTimeRef to match alphaTab's rescaled wall clock for the new speed.
-    currentTimeRef.current = prevSongMs / Math.max(0.1, speed);
+    if (audioRef.current) {
+      audioRef.current.playbackRate = speed;
+      audioRef.current.preservesPitch = true;
+    }
+    const api = apiRef.current;
+    if (api) {
+      const prevSongMs = synthTimeRef.current * Math.max(0.1, oldSpeed);
+      api.playbackSpeed = speed;
+      synthTimeRef.current = prevSongMs / Math.max(0.1, speed);
+    }
   }, [speed]);
 
   useEffect(() => {
     const api = apiRef.current;
-    if (api) applyEffectiveCountIn(api, countInEnabled);
-  }, [countInEnabled]);
+    if (api) api.countInVolume = isMp3Clock ? 0 : countInEnabled ? 1.0 : 0;
+  }, [countInEnabled, isMp3Clock]);
 
   useEffect(() => {
     const api = apiRef.current;
@@ -611,17 +843,65 @@ export const TabViewer = forwardRef<TabViewerHandle, TabViewerProps>(function Ta
   }, [metronomeEnabled]);
 
   useEffect(() => {
+    if (audioRef.current) audioRef.current.loop = loopEnabled;
     const api = apiRef.current;
     if (api) api.isLooping = loopEnabled;
   }, [loopEnabled]);
 
   useEffect(() => {
+    if (audioRef.current) audioRef.current.volume = masterVolume;
     const api = apiRef.current;
     if (api) api.masterVolume = masterVolume;
   }, [masterVolume]);
 
   return (
-    <div ref={viewportRef} className={`tab-viewport theme-${sheetTheme}`}>
+    <div
+      ref={viewportRef}
+      className={`tab-viewport theme-${sheetTheme} ${isMp3Clock ? 'mp3-clock-active' : ''}`}
+    >
+      <audio
+        ref={audioRef}
+        style={{ display: 'none' }}
+        onLoadedMetadata={() => {
+          if (propsRef.current.isMp3Clock) {
+            rebuildTimeline();
+            renderMp3Cursor(false, true);
+          }
+        }}
+        onPlay={() => {
+          if (!propsRef.current.isMp3Clock) return;
+          isPlayingRef.current = true;
+          callbacksRef.current.onPlayStateChange(true);
+          startRafLoop();
+        }}
+        onPause={() => {
+          if (!propsRef.current.isMp3Clock) return;
+          isPlayingRef.current = false;
+          stopRafLoop();
+          callbacksRef.current.onPlayStateChange(false);
+          renderMp3Cursor(false, true);
+        }}
+        onSeeked={() => {
+          if (!propsRef.current.isMp3Clock) return;
+          renderMp3Cursor(false, true);
+        }}
+        onTimeUpdate={() => {
+          if (!propsRef.current.isMp3Clock) return;
+          if (rafIdRef.current === null) {
+            renderMp3Cursor(false, false);
+            if (audioRef.current && !audioRef.current.paused) {
+              startRafLoop();
+            }
+          }
+        }}
+        onEnded={() => {
+          if (!propsRef.current.isMp3Clock) return;
+          isPlayingRef.current = false;
+          stopRafLoop();
+          callbacksRef.current.onPlayStateChange(false);
+          renderMp3Cursor(false, true);
+        }}
+      />
       {isRendering && <div className="loading-pill">Rendering tablature...</div>}
       {countInBeat && (
         <div className="countin-overlay">
@@ -629,7 +909,11 @@ export const TabViewer = forwardRef<TabViewerHandle, TabViewerProps>(function Ta
         </div>
       )}
       <div className="tab-paper">
-        <div ref={surfaceRef} />
+        <div className="at-host" style={{ position: 'relative' }}>
+          <div ref={surfaceRef} />
+          <div ref={mp3BarElRef} className="lt-cursor-bar" style={{ display: 'none' }} />
+          <div ref={mp3BeatElRef} className="lt-cursor-beat" style={{ display: 'none' }} />
+        </div>
       </div>
     </div>
   );

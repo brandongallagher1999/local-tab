@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { app, BrowserWindow, dialog, ipcMain, protocol, shell } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, nativeImage, protocol, shell } from 'electron';
 import {
   copyAudioIntoSong,
   copyTabIntoSong,
@@ -17,6 +17,7 @@ import {
   writeTabBytes,
 } from './library';
 import { searchSongsterr } from './songsterr';
+import { autoSyncSong } from './sync';
 import { downloadYouTubeAudio, extractYouTubeVideoId, fetchYouTubeOEmbed, getToolStatus } from './tools';
 import type { DownloadProgressEvent, SongMeta } from './types';
 
@@ -34,6 +35,20 @@ protocol.registerSchemesAsPrivileged([
 ]);
 
 let mainWindow: BrowserWindow | null = null;
+
+function resolveAppIcon() {
+  const candidates = [
+    path.join(__dirname, '../build/icon.png'),
+    path.join(process.resourcesPath ?? '', 'build/icon.png'),
+  ];
+  for (const candidate of candidates) {
+    if (candidate && fs.existsSync(candidate)) {
+      const icon = nativeImage.createFromPath(candidate);
+      if (!icon.isEmpty()) return icon;
+    }
+  }
+  return undefined;
+}
 
 function getMimeType(filePath: string): string {
   const ext = path.extname(filePath).toLowerCase();
@@ -165,6 +180,7 @@ function registerLocalTabProtocol() {
 }
 
 function createWindow() {
+  const appIcon = resolveAppIcon();
   mainWindow = new BrowserWindow({
     width: 1440,
     height: 920,
@@ -173,6 +189,7 @@ function createWindow() {
     backgroundColor: '#0e1116',
     titleBarStyle: 'hiddenInset',
     trafficLightPosition: { x: 16, y: 16 },
+    icon: appIcon,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
@@ -334,6 +351,10 @@ function registerIpcHandlers() {
     return new Uint8Array(buffer);
   });
 
+  ipcMain.handle('library:autoSync', (_e, songId: string, barStartsMs: number[]) =>
+    autoSyncSong(songId, barStartsMs)
+  );
+
   ipcMain.handle(
     'library:updateMeta',
     (
@@ -370,7 +391,15 @@ function registerIpcHandlers() {
   });
 }
 
+app.setName('LocalTab');
+
 app.whenReady().then(() => {
+  if (process.platform === 'darwin' && app.dock) {
+    const appIcon = resolveAppIcon();
+    if (appIcon) {
+      app.dock.setIcon(appIcon);
+    }
+  }
   ensureLibraryDir();
   registerLocalTabProtocol();
   registerIpcHandlers();

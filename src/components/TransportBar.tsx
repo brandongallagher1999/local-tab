@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Disc3,
   Pause,
@@ -71,13 +71,36 @@ export function TransportBar({
 }: TransportBarProps) {
   const effectiveBpm = bpm > 0 ? Math.round(bpm * speed) : 0;
   const [dragMs, setDragMs] = useState<number | null>(null);
+  const dragValueRef = useRef<number | null>(null);
+  const isDraggingRef = useRef(false);
   const displayTimeMs = dragMs ?? currentTimeMs;
   const safeEndMs = Math.max(1, endTimeMs);
 
   const commitSeek = (value: number) => {
+    isDraggingRef.current = false;
+    dragValueRef.current = null;
     setDragMs(null);
     onSeek(value);
   };
+
+  useEffect(() => {
+    const handleGlobalPointerUp = () => {
+      if (!isDraggingRef.current) return;
+      const val = dragValueRef.current;
+      isDraggingRef.current = false;
+      dragValueRef.current = null;
+      setDragMs(null);
+      if (val !== null) {
+        onSeek(val);
+      }
+    };
+    window.addEventListener('pointerup', handleGlobalPointerUp);
+    window.addEventListener('pointercancel', handleGlobalPointerUp);
+    return () => {
+      window.removeEventListener('pointerup', handleGlobalPointerUp);
+      window.removeEventListener('pointercancel', handleGlobalPointerUp);
+    };
+  }, [onSeek]);
 
   return (
     <footer className="transport-bar">
@@ -89,18 +112,26 @@ export function TransportBar({
           max={safeEndMs}
           value={Math.min(displayTimeMs, safeEndMs)}
           disabled={!isReady}
-          onPointerDown={() => setDragMs(currentTimeMs)}
+          onPointerDown={() => {
+            isDraggingRef.current = true;
+            dragValueRef.current = currentTimeMs;
+            setDragMs(currentTimeMs);
+          }}
           onChange={(e) => {
             const val = Number(e.target.value);
-            if (dragMs !== null) {
+            if (isDraggingRef.current) {
+              dragValueRef.current = val;
               setDragMs(val);
             } else {
-              // Handles keyboard / programmatic changes immediately
               onSeek(val);
             }
           }}
           onPointerUp={(e) => commitSeek(Number((e.target as HTMLInputElement).value))}
-          onPointerCancel={() => setDragMs(null)}
+          onPointerCancel={() => {
+            isDraggingRef.current = false;
+            dragValueRef.current = null;
+            setDragMs(null);
+          }}
           className="timeline-slider"
           aria-label="Playback position"
         />
