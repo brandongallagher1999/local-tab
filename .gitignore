@@ -145,6 +145,13 @@ vite.config.js.timestamp-*
 vite.config.ts.timestamp-*
 .vite/
 
+# Electron build output
+dist-electron/
+
+# Generated alphaTab assets
+public/font/
+public/soundfont/
+
 # Astro generated types
 .astro/
 

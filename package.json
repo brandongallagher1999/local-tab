@@ -1,0 +1,38 @@
+{
+  "name": "local-tab",
+  "version": "0.1.0",
+  "description": "Local-first Songsterr-style Guitar Pro tab player with YouTube MP3 sync",
+  "main": "dist-electron/main.js",
+  "private": true,
+  "trustedDependencies": [
+    "electron"
+  ],
+  "scripts": {
+    "dev": "concurrently -k \"vite\" \"bun run dev:electron\"",
+    "dev:electron": "wait-on tcp:5173 && bun run build:electron && cross-env VITE_DEV_SERVER_URL=http://localhost:5173 electron .",
+    "build:electron": "tsc -p tsconfig.electron.json",
+    "build:renderer": "vite build",
+    "build": "bun run build:renderer && bun run build:electron",
+    "start": "bun run build && electron .",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.electron.json --noEmit"
+  },
+  "dependencies": {
+    "@coderline/alphatab": "^1.9.0",
+    "lucide-react": "^1.0.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@coderline/alphatab-vite": "^1.9.0",
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "concurrently": "^9.1.2",
+    "cross-env": "^7.0.3",
+    "electron": "^35.0.0",
+    "typescript": "^5.7.3",
+    "vite": "^6.1.0",
+    "wait-on": "^8.0.2"
+  }
+}
