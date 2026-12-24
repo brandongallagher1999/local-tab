@@ -139,6 +139,7 @@ export const TabViewer = forwardRef<TabViewerHandle, TabViewerProps>(function Ta
   const pendingPauseRestoreRef = useRef<number | null>(null);
   const pendingRenderRestoreRef = useRef<{ timeMs: number; wasPlaying: boolean } | null>(null);
   const lastSeekGuardRef = useRef<{ wallMs: number; until: number } | null>(null);
+  const pendingScrollTimerRef = useRef<number | null>(null);
   const prevSpeedRef = useRef(speed);
   const propsRef = useRef({
     audioMode,
@@ -177,14 +178,41 @@ export const TabViewer = forwardRef<TabViewerHandle, TabViewerProps>(function Ta
     return Math.max(0, wallMs) * spd;
   };
 
+  const scheduleScrollToCursor = (api: alphaTab.AlphaTabApi) => {
+    if (pendingScrollTimerRef.current !== null) {
+      window.clearTimeout(pendingScrollTimerRef.current);
+    }
+    // Wait briefly for alphaTab's internal beginInvoke() to place .at-cursor-beat, then scroll directly
+    // so large jumps always land on the exact target measure with upcoming bars visible below.
+    pendingScrollTimerRef.current = window.setTimeout(() => {
+      pendingScrollTimerRef.current = null;
+      if (apiRef.current !== api) return;
+      const vp = viewportRef.current;
+      const bc = surfaceRef.current?.querySelector('.at-cursor-beat') as HTMLElement | null;
+      if (vp && bc) {
+        const vpRect = vp.getBoundingClientRect();
+        const bcRect = bc.getBoundingClientRect();
+        if (bcRect.height > 2) {
+          const targetTop = vp.scrollTop + (bcRect.top - vpRect.top) - vp.clientHeight * 0.28;
+          vp.scrollTop = Math.max(0, targetTop);
+          return;
+        }
+      }
+      api.scrollToCursor();
+    }, 60);
+  };
+
   const seekWallMs = (wallMs: number) => {
     const api = apiRef.current;
     if (!api) return;
     const clamped = Math.max(0, wallMs);
+    pendingRenderRestoreRef.current = null;
+    pendingPauseRestoreRef.current = null;
     currentTimeRef.current = clamped;
     lastSeekGuardRef.current = { wallMs: clamped, until: Date.now() + 260 };
     snapCursorTransition();
     api.timePosition = clamped;
+    scheduleScrollToCursor(api);
   };
 
   const cancelCountIn = () => {
@@ -378,12 +406,13 @@ export const TabViewer = forwardRef<TabViewerHandle, TabViewerProps>(function Ta
       if (pending) {
         pendingRenderRestoreRef.current = null;
         if (pending.wasPlaying) {
-          // Keep MP3 streaming without an audio blip; re-center scroll on the newly rendered track.
-          api.scrollToCursor();
+          scheduleScrollToCursor(api);
         } else {
-          currentTimeRef.current = pending.timeMs;
-          api.timePosition = pending.timeMs;
-          api.scrollToCursor();
+          // Use currentTimeRef (latest user position) rather than a stale snapshot from before render started.
+          const restoreMs = currentTimeRef.current;
+          snapCursorTransition();
+          api.timePosition = restoreMs;
+          scheduleScrollToCursor(api);
         }
       }
     });
@@ -429,6 +458,7 @@ export const TabViewer = forwardRef<TabViewerHandle, TabViewerProps>(function Ta
         }
       } else if (args.isSeek) {
         snapCursorTransition();
+        scheduleScrollToCursor(api);
       }
       currentTimeRef.current = args.currentTime;
       // Report speed-normalized real song time so 1:00 on the slider is always 1:00 in the song.
@@ -436,6 +466,14 @@ export const TabViewer = forwardRef<TabViewerHandle, TabViewerProps>(function Ta
         wallMsToSongMs(args.currentTime),
         wallMsToSongMs(args.endTime)
       );
+    });
+
+    api.beatMouseUp.on(() => {
+      // When user clicks directly on a beat in the tab, clear any stale seek/render guards and snap the cursor cleanly.
+      lastSeekGuardRef.current = null;
+      pendingPauseRestoreRef.current = null;
+      pendingRenderRestoreRef.current = null;
+      snapCursorTransition();
     });
 
     api.scoreLoaded.on((score) => {
@@ -468,6 +506,10 @@ export const TabViewer = forwardRef<TabViewerHandle, TabViewerProps>(function Ta
 
     return () => {
       cancelCountIn();
+      if (pendingScrollTimerRef.current !== null) {
+        window.clearTimeout(pendingScrollTimerRef.current);
+        pendingScrollTimerRef.current = null;
+      }
       api.destroy();
       apiRef.current = null;
       scoreRef.current = null;
