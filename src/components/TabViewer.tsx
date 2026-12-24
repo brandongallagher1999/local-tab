@@ -6,7 +6,7 @@ import {
   useState,
 } from 'react';
 import * as alphaTab from '@coderline/alphatab';
-import type { AudioMode, SheetTheme, TrackInfo } from '../types';
+import type { AudioMode, SheetTheme, SyncPointData, TrackInfo } from '../types';
 import { startWebAudioCountIn, type CountInController } from '../utils/countIn';
 
 const TRACK_COLORS = [
@@ -35,6 +35,8 @@ export interface TabViewerHandle {
   setLoop: (enabled: boolean) => void;
   setMasterVolume: (volume: number) => void;
   getCurrentTimeMs: () => number;
+  getBarStartsMs: () => number[];
+  getCurrentBarIndex: () => number;
 }
 
 interface TabViewerProps {
@@ -43,6 +45,7 @@ interface TabViewerProps {
   tabBytes?: Uint8Array | null;
   audioBytes?: Uint8Array | null;
   audioOffsetMs: number;
+  syncPoints?: SyncPointData[];
   audioMode: AudioMode;
   sheetTheme: SheetTheme;
   showStandardNotation?: boolean;
@@ -82,17 +85,68 @@ function applyThemeResources(settings: alphaTab.Settings, theme: SheetTheme) {
   }
 }
 
-function setInitialSyncPoint(score: alphaTab.model.Score, offsetMs: number) {
+function computeBarStartsMs(score: alphaTab.model.Score): number[] {
+  let bpm = score.tempo || 120;
+  let ms = 0;
+  const starts: number[] = [];
+  for (let i = 0; i < score.masterBars.length; i++) {
+    const mb = score.masterBars[i];
+    if (mb.tempoAutomation?.value) {
+      bpm = mb.tempoAutomation.value;
+    }
+    starts.push(ms);
+    const beats = mb.timeSignatureNumerator * (4 / mb.timeSignatureDenominator);
+    ms += beats * (60000 / bpm);
+  }
+  return starts;
+}
+
+function applyScoreSyncPoints(
+  score: alphaTab.model.Score,
+  offsetMs: number,
+  syncPoints?: SyncPointData[]
+) {
   if (!score.masterBars || score.masterBars.length === 0) return;
-  const bar = score.masterBars[0];
-  const auto = new alphaTab.model.Automation();
-  auto.type = alphaTab.model.AutomationType.SyncPoint;
-  auto.ratioPosition = 0;
-  const data = new alphaTab.model.SyncPointData();
-  data.barOccurence = 0;
-  data.millisecondOffset = Math.max(0, Math.round(offsetMs));
-  auto.syncPointValue = data;
-  bar.syncPoints = [auto];
+  for (const mb of score.masterBars) {
+    mb.syncPoints = undefined;
+  }
+
+  const normalized: SyncPointData[] = [];
+  if (syncPoints && syncPoints.length > 0) {
+    const sorted = [...syncPoints]
+      .filter((p) => p.barIndex >= 0 && p.barIndex < score.masterBars.length)
+      .sort((a, b) => a.barIndex - b.barIndex);
+    let lastBar = -1;
+    let lastMs = -1;
+    for (const p of sorted) {
+      const ms = Math.max(0, Math.round(p.millisecondOffset));
+      if (p.barIndex <= lastBar || ms <= lastMs) continue;
+      normalized.push({ barIndex: p.barIndex, millisecondOffset: ms });
+      lastBar = p.barIndex;
+      lastMs = ms;
+    }
+  }
+
+  if (normalized.length === 0) {
+    normalized.push({ barIndex: 0, millisecondOffset: Math.max(0, Math.round(offsetMs)) });
+  } else if (normalized[0].barIndex !== 0) {
+    const bar0Ms = Math.max(0, Math.round(offsetMs));
+    if (bar0Ms < normalized[0].millisecondOffset) {
+      normalized.unshift({ barIndex: 0, millisecondOffset: bar0Ms });
+    }
+  }
+
+  for (const pt of normalized) {
+    const bar = score.masterBars[pt.barIndex];
+    const auto = new alphaTab.model.Automation();
+    auto.type = alphaTab.model.AutomationType.SyncPoint;
+    auto.ratioPosition = 0;
+    const data = new alphaTab.model.SyncPointData();
+    data.barOccurence = 0;
+    data.millisecondOffset = pt.millisecondOffset;
+    auto.syncPointValue = data;
+    bar.syncPoints = [auto];
+  }
 }
 
 function resolveStaveProfile(
@@ -112,6 +166,7 @@ export const TabViewer = forwardRef<TabViewerHandle, TabViewerProps>(function Ta
     tabBytes,
     audioBytes,
     audioOffsetMs,
+    syncPoints,
     audioMode,
     sheetTheme,
     showStandardNotation = false,
@@ -364,6 +419,22 @@ export const TabViewer = forwardRef<TabViewerHandle, TabViewerProps>(function Ta
       }
       return wallMsToSongMs(currentTimeRef.current);
     },
+    getBarStartsMs() {
+      const score = scoreRef.current;
+      return score ? computeBarStartsMs(score) : [];
+    },
+    getCurrentBarIndex() {
+      const score = scoreRef.current;
+      if (!score) return 0;
+      const starts = computeBarStartsMs(score);
+      const songMs = wallMsToSongMs(currentTimeRef.current);
+      let idx = 0;
+      for (let i = 0; i < starts.length; i++) {
+        if (starts[i] <= songMs) idx = i;
+        else break;
+      }
+      return idx;
+    },
   }));
 
   // Initialize alphaTab once
@@ -544,7 +615,7 @@ export const TabViewer = forwardRef<TabViewerHandle, TabViewerProps>(function Ta
         const backing = new alphaTab.model.BackingTrack();
         backing.rawAudioFile = audioBytes;
         score.backingTrack = backing;
-        setInitialSyncPoint(score, audioOffsetMs);
+        applyScoreSyncPoints(score, audioOffsetMs, syncPoints);
       }
 
       const hasAnyBacking = Boolean(score.backingTrack?.rawAudioFile?.byteLength);
@@ -598,14 +669,14 @@ export const TabViewer = forwardRef<TabViewerHandle, TabViewerProps>(function Ta
     }
   }, [showStandardNotation]);
 
-  // Apply audio offset sync point updates live
+  // Apply audio offset / multi-point sync updates live
   useEffect(() => {
     const api = apiRef.current;
     const score = scoreRef.current;
     if (!api || !score || !score.backingTrack?.rawAudioFile?.byteLength) return;
-    setInitialSyncPoint(score, audioOffsetMs);
+    applyScoreSyncPoints(score, audioOffsetMs, syncPoints);
     api.updateSyncPoints();
-  }, [audioOffsetMs]);
+  }, [audioOffsetMs, syncPoints]);
 
   // Switch between MP3 backing track and Synth live
   useEffect(() => {

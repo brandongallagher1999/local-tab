@@ -17,6 +17,7 @@ import {
   writeTabBytes,
 } from './library';
 import { searchSongsterr } from './songsterr';
+import { autoSyncSong } from './sync';
 import { downloadYouTubeAudio, extractYouTubeVideoId, fetchYouTubeOEmbed, getToolStatus } from './tools';
 import type { DownloadProgressEvent, SongMeta } from './types';
 
@@ -349,6 +350,10 @@ function registerIpcHandlers() {
     const buffer = fs.readFileSync(filePath);
     return new Uint8Array(buffer);
   });
+
+  ipcMain.handle('library:autoSync', (_e, songId: string, barStartsMs: number[]) =>
+    autoSyncSong(songId, barStartsMs)
+  );
 
   ipcMain.handle(
     'library:updateMeta',

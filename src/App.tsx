@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { ExternalLink, FileMusic, Music, Upload } from 'lucide-react';
+import { ExternalLink, FileMusic, Music, Sparkles, Upload } from 'lucide-react';
 import { AddSongModal } from './components/AddSongModal';
 import { LibraryDrawer } from './components/LibraryDrawer';
 import { TabViewer, type TabViewerHandle } from './components/TabViewer';
@@ -47,6 +47,8 @@ export default function App() {
   const [masterVolume, setMasterVolume] = useState(0.9);
 
   const [isDraggingOver, setIsDraggingOver] = useState(false);
+  const [isAutoSyncing, setIsAutoSyncing] = useState(false);
+  const autoSyncedSongIdsRef = useRef<Set<string>>(new Set());
   const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
@@ -200,16 +202,53 @@ export default function App() {
   const handleAdjustOffset = useCallback(
     async (nextOffset: number) => {
       const clamped = Math.max(0, Math.round(nextOffset));
-      setActiveSong((prev) => ({ ...prev, audioOffsetMs: clamped }));
+      setActiveSong((prev) => ({ ...prev, audioOffsetMs: clamped, syncPoints: undefined }));
       if (!isDemo) {
         const updated = await window.localTab.updateSongMeta(activeSong.id, {
           audioOffsetMs: clamped,
+          syncPoints: undefined,
         });
         setSongs((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
       }
     },
     [activeSong.id, isDemo]
   );
+
+  const handleAutoSync = useCallback(async () => {
+    if (isDemo || !hasBackingTrack || isAutoSyncing) return;
+    const barStartsMs = viewerRef.current?.getBarStartsMs() ?? [];
+    if (barStartsMs.length === 0) return;
+    setIsAutoSyncing(true);
+    try {
+      const updated = await window.localTab.autoSyncSong(activeSong.id, barStartsMs);
+      setActiveSong(updated);
+      setSongs((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+      showToast(`Auto-synced ${updated.syncPoints?.length ?? 0} bar anchors to MP3 (bar 1 @ ${updated.audioOffsetMs} ms).`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Auto-sync failed.');
+    } finally {
+      setIsAutoSyncing(false);
+    }
+  }, [activeSong.id, hasBackingTrack, isAutoSyncing, isDemo, showToast]);
+
+  const handlePinBarHere = useCallback(async () => {
+    if (isDemo || !hasBackingTrack) return;
+    const barIndex = viewerRef.current?.getCurrentBarIndex() ?? 0;
+    const audioMs = Math.max(0, Math.round(viewerRef.current?.getCurrentTimeMs() ?? 0));
+    const existing = activeSong.syncPoints ?? [{ barIndex: 0, millisecondOffset: activeSong.audioOffsetMs }];
+    const merged = existing
+      .filter((p) => p.barIndex !== barIndex && !(p.barIndex < barIndex && p.millisecondOffset >= audioMs) && !(p.barIndex > barIndex && p.millisecondOffset <= audioMs))
+      .concat([{ barIndex, millisecondOffset: audioMs }])
+      .sort((a, b) => a.barIndex - b.barIndex);
+    const nextOffset = barIndex === 0 ? audioMs : activeSong.audioOffsetMs;
+    const updated = await window.localTab.updateSongMeta(activeSong.id, {
+      audioOffsetMs: nextOffset,
+      syncPoints: merged,
+    });
+    setActiveSong(updated);
+    setSongs((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+    showToast(`Pinned bar ${barIndex + 1} to ${audioMs} ms (${merged.length} sync pts).`);
+  }, [activeSong.audioOffsetMs, activeSong.id, activeSong.syncPoints, hasBackingTrack, isDemo, showToast]);
 
   const handleTrackMute = useCallback((index: number) => {
     setTracks((prev) => {
@@ -382,8 +421,30 @@ export default function App() {
                   <>
                     <span className="badge ok">
                       <Music size={10} />
-                      MP3 Synced
+                      {activeSong.syncPoints && activeSong.syncPoints.length > 1
+                        ? `Synced · ${activeSong.syncPoints.length} pts`
+                        : 'MP3 Synced'}
                     </span>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      style={{ padding: '4px 9px', fontSize: 11.5 }}
+                      disabled={isAutoSyncing}
+                      onClick={() => void handleAutoSync()}
+                      title="Analyze MP3 drum/chord onsets and lock every bar to the real recording tempo"
+                    >
+                      <Sparkles size={12} />
+                      {isAutoSyncing ? 'Syncing...' : 'Auto-Sync'}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      style={{ padding: '4px 9px', fontSize: 11.5 }}
+                      onClick={() => void handlePinBarHere()}
+                      title="Pin the current bar to the exact current MP3 timestamp"
+                    >
+                      Pin Bar
+                    </button>
                     <div className="offset-control" title="Adjust where tab beat 1 starts inside the MP3">
                       <span style={{ color: 'var(--text-muted)', paddingRight: 4 }}>Offset</span>
                       <button type="button" onClick={() => void handleAdjustOffset(activeSong.audioOffsetMs - 100)}>
@@ -398,18 +459,6 @@ export default function App() {
                       </button>
                       <button type="button" onClick={() => void handleAdjustOffset(activeSong.audioOffsetMs + 100)}>
                         +100
-                      </button>
-                      <button
-                        type="button"
-                        style={{ marginLeft: 4, color: 'var(--accent)' }}
-                        onClick={() => {
-                          const pos = viewerRef.current?.getCurrentTimeMs() ?? 0;
-                          void handleAdjustOffset(pos);
-                          showToast(`Aligned bar 1 to ${Math.round(pos)} ms`);
-                        }}
-                        title="Snap bar 1 to current playback position"
-                      >
-                        Snap
                       </button>
                     </div>
                   </>
@@ -429,6 +478,7 @@ export default function App() {
               tabBytes={isDemo ? undefined : tabBytes}
               audioBytes={isDemo ? undefined : audioBytes}
               audioOffsetMs={activeSong.audioOffsetMs}
+              syncPoints={activeSong.syncPoints}
               audioMode={audioMode}
               sheetTheme={sheetTheme}
               showStandardNotation={showStandardNotation}
@@ -442,6 +492,19 @@ export default function App() {
                 setActiveTrackIndex(idx);
                 setBpm(loadedBpm);
                 setHasBackingTrack(bt);
+                // Automatically align unsynced songs once on first load using ffmpeg onset tracking.
+                if (
+                  !isDemo &&
+                  bt &&
+                  activeSong.audioOffsetMs === 0 &&
+                  (!activeSong.syncPoints || activeSong.syncPoints.length <= 1) &&
+                  !autoSyncedSongIdsRef.current.has(activeSong.id)
+                ) {
+                  autoSyncedSongIdsRef.current.add(activeSong.id);
+                  window.setTimeout(() => {
+                    void handleAutoSync();
+                  }, 150);
+                }
               }}
               onPlayerReadyChange={setIsReady}
               onPlayStateChange={setIsPlaying}
